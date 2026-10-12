@@ -1,0 +1,4 @@
+
+DEAL::ExtSTSStepper: resizes 1, final size 4
+DEAL::ExtSTSStepper: step count is within one of the run without resize: yes
+DEAL::ExtSTSStepper: error is small: yes

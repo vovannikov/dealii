@@ -20,6 +20,11 @@ for (S : REAL_SCALARS; V : DEAL_II_VEC_TEMPLATES)
     template class SUNDIALS::LSRKStepperSSP<V<S>>;
     template class SUNDIALS::SplittingStepper<V<S>>;
 #endif
+#if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+    template class SUNDIALS::MRIStepperBase<V<S>>;
+    template class SUNDIALS::MRIStepper<V<S>>;
+    template class SUNDIALS::ExtSTSStepper<V<S>>;
+#endif
   }
 
 // parallel Vector and BlockVector
@@ -31,6 +36,11 @@ for (S : REAL_SCALARS; V : DEAL_II_VEC_TEMPLATES)
     template class SUNDIALS::LSRKStepperSTS<LinearAlgebra::distributed::V<S>>;
     template class SUNDIALS::LSRKStepperSSP<LinearAlgebra::distributed::V<S>>;
     template class SUNDIALS::SplittingStepper<LinearAlgebra::distributed::V<S>>;
+#endif
+#if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+    template class SUNDIALS::MRIStepperBase<LinearAlgebra::distributed::V<S>>;
+    template class SUNDIALS::MRIStepper<LinearAlgebra::distributed::V<S>>;
+    template class SUNDIALS::ExtSTSStepper<LinearAlgebra::distributed::V<S>>;
 #endif
   }
 
@@ -44,6 +54,11 @@ for (V : DEAL_II_VEC_TEMPLATES)
     template class SUNDIALS::LSRKStepperSTS<TrilinosWrappers::MPI::V>;
     template class SUNDIALS::LSRKStepperSSP<TrilinosWrappers::MPI::V>;
     template class SUNDIALS::SplittingStepper<TrilinosWrappers::MPI::V>;
+#  endif
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+    template class SUNDIALS::MRIStepperBase<TrilinosWrappers::MPI::V>;
+    template class SUNDIALS::MRIStepper<TrilinosWrappers::MPI::V>;
+    template class SUNDIALS::ExtSTSStepper<TrilinosWrappers::MPI::V>;
 #  endif
   }
 #endif
@@ -59,6 +74,11 @@ for (V : DEAL_II_VEC_TEMPLATES)
     template class SUNDIALS::LSRKStepperSTS<PETScWrappers::MPI::V>;
     template class SUNDIALS::LSRKStepperSSP<PETScWrappers::MPI::V>;
     template class SUNDIALS::SplittingStepper<PETScWrappers::MPI::V>;
+#    endif
+#    if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+    template class SUNDIALS::MRIStepperBase<PETScWrappers::MPI::V>;
+    template class SUNDIALS::MRIStepper<PETScWrappers::MPI::V>;
+    template class SUNDIALS::ExtSTSStepper<PETScWrappers::MPI::V>;
 #    endif
   }
 #  endif

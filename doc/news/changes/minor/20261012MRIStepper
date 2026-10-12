@@ -1,0 +1,6 @@
+New: Added the classes SUNDIALS::MRIStepper and SUNDIALS::ExtSTSStepper, which
+wrap SUNDIALS' MRIStep multirate integrator with an arbitrary inner stepper and
+with the built-in super-time-stepping inner integrator, respectively. Both
+support adaptive outer steps and require SUNDIALS 7.9.0 or newer.
+<br>
+(Vladimir Ivannikov, 2026/10/12)

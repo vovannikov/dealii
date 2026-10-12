@@ -1,0 +1,4 @@
+
+DEAL::MRIStepper: restarts 4
+DEAL::MRIStepper: same number of steps as without restarts: yes
+DEAL::MRIStepper: error is small: yes

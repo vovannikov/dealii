@@ -1,0 +1,6 @@
+
+DEAL::IMEX, error is below 1e-4: true
+DEAL::Linear solver is called: true
+DEAL::Heun-Euler coupling, error is below 1e-4: true
+DEAL::ERK33a coupling, error is below 1e-4: true
+DEAL::Conflicting tables are rejected: true
