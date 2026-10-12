@@ -78,6 +78,86 @@ namespace SUNDIALS
   class SplittingStepper;
 #  endif
 
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+  /**
+   * Forward declare MRIStepper.
+   */
+  template <typename VectorType>
+  class MRIStepper;
+#  endif
+
+  namespace internal
+  {
+    /**
+     * Smart pointers to SUNDIALS linear and nonlinear solvers that a stepper
+     * creates and that ARKODE does not take ownership of.
+     */
+    using SUNLinearSolverPtr =
+      std::unique_ptr<std::remove_pointer_t<SUNLinearSolver>,
+                      void (*)(SUNLinearSolver)>;
+    using SUNNonlinearSolverPtr =
+      std::unique_ptr<std::remove_pointer_t<SUNNonlinearSolver>,
+                      void (*)(SUNNonlinearSolver)>;
+
+    /**
+     * Deleters for SUNLinearSolverPtr and SUNNonlinearSolverPtr.
+     */
+    inline void
+    free_linear_solver(SUNLinearSolver solver)
+    {
+      if (solver)
+        SUNLinSolFree(solver);
+    }
+
+    inline void
+    free_nonlinear_solver(SUNNonlinearSolver solver)
+    {
+      if (solver)
+        SUNNonlinSolFree(solver);
+    }
+
+    /**
+     * Solvers that a stepper creates to solve the implicit stage equations of
+     * ARKODE.
+     */
+    template <typename VectorType>
+    struct ImplicitSolverStorage
+    {
+      ImplicitSolverStorage()
+        : default_linear_solver(nullptr, free_linear_solver)
+        , fixed_point_solver(nullptr, free_nonlinear_solver)
+      {}
+
+      /**
+       * Linear solver for applying the Jacobian of the implicit function in
+       * the nonlinear solver. This is used if the user provides both
+       * jacobian_times_vector() and solve_linearized_system().
+       */
+      std::unique_ptr<LinearSolverWrapper<VectorType>> linear_solver;
+
+      /**
+       * SUNDIALS' default linear solver for the Jacobian system. This is used
+       * if the user provides jacobian_times_vector() but not
+       * solve_linearized_system().
+       */
+      SUNLinearSolverPtr default_linear_solver;
+
+      /**
+       * SUNDIALS' fixed-point solver. This is used if the user provides
+       * implicit_function() but not jacobian_times_vector().
+       */
+      SUNNonlinearSolverPtr fixed_point_solver;
+
+      void
+      reset()
+      {
+        fixed_point_solver.reset();
+        default_linear_solver.reset();
+        linear_solver.reset();
+      }
+    };
+  } // namespace internal
+
   /**
    * A base class for the implementation of ARKode stepper classes.
    *
@@ -104,6 +184,14 @@ namespace SUNDIALS
      * resize() on its sub-steppers.
      */
     friend class SplittingStepper<VectorType>;
+#  endif
+
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+    /**
+     * Make MRIStepper a friend so that it can call attach(), reinit() and
+     * resize() on its inner stepper.
+     */
+    friend class MRIStepper<VectorType>;
 #  endif
 
     /**
@@ -213,10 +301,12 @@ namespace SUNDIALS
     {
       Assert(pending_exception_ptr != nullptr,
              ExcMessage("This stepper is not attached to an ARKode object."));
-      return internal::InvocationContext{*pending_exception_ptr
+      return internal::InvocationContext
+      {
+        *pending_exception_ptr
 #  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
-                                         ,
-                                         sundials_context
+          ,
+          sundials_context
 #  endif
       };
     }
@@ -1085,36 +1175,21 @@ namespace SUNDIALS
     AdditionalData data;
 
     /**
-     * Linear solver for applying the Jacobian of the implicit function in the
-     * nonlinear solver. This is used if the user provides both
-     * jacobian_times_vector() and solve_linearized_system().
+     * Solvers of the implicit stage equations.
      */
-    std::optional<internal::LinearSolverWrapper<VectorType>> linear_solver;
+    internal::ImplicitSolverStorage<VectorType> implicit_solver;
 
     /**
      * Linear solver for applying the mass matrix. This is used if the user
      * provides both mass_times_vector() and solve_mass().
      */
-    std::optional<internal::LinearSolverWrapper<VectorType>> mass_solver;
-
-    /**
-     * SUNDIALS' default linear solver for the Jacobian system. This is used if
-     * the user provides jacobian_times_vector() but not
-     * solve_linearized_system().
-     */
-    std::optional<internal::SundialsLinearSolver> default_linear_solver;
+    std::unique_ptr<internal::LinearSolverWrapper<VectorType>> mass_solver;
 
     /**
      * SUNDIALS' default linear solver for the mass system. This is used if the
      * user provides mass_times_vector() but not solve_mass().
      */
-    std::optional<internal::SundialsLinearSolver> default_mass_solver;
-
-    /**
-     * SUNDIALS' fixed-point solver. This is used if the user provides
-     * implicit_function() but not jacobian_times_vector().
-     */
-    std::optional<internal::SundialsNonlinearSolver> fixed_point_solver;
+    internal::SUNLinearSolverPtr default_mass_solver;
 
     /**
      * ARKODE memory object. Declared after the solvers above so that it is
@@ -2192,6 +2267,540 @@ namespace SUNDIALS
   }
 
 #  endif // DEAL_II_SUNDIALS_VERSION_GTE(7, 2, 0)
+
+
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+
+  /**
+   * Configuration of the slow part of the multirate infinitesimal (MRI)
+   * steppers MRIStepper and ExtSTSStepper.
+   */
+  struct MRIStepSlowData
+  {
+    /**
+     * Name of the MRI coupling table passed to
+     * MRIStepCoupling_LoadTableByName(), e.g., `"ARKODE_MRI_GARK_ERK33a"`. If
+     * all three table names are empty, the SUNDIALS default is used.
+     */
+    std::string coupling_table;
+
+    /**
+     * Name of an explicit (ERK) Butcher table that is converted to an explicit
+     * MRI coupling table by MRIStepCoupling_MIStoMRI(). The table must have an
+     * embedding to allow for adaptive outer steps. Mutually exclusive with
+     * the other two table names.
+     */
+    std::string explicit_butcher_table;
+
+    /**
+     * Name of an implicit (DIRK) Butcher table that is converted to an
+     * implicit MRI coupling table by MRIStepCoupling_MIStoMRI(). Mutually
+     * exclusive with the other two table names.
+     */
+    std::string implicit_butcher_table;
+
+    /**
+     * Specify whether the slow implicit part is linear.
+     */
+    bool implicit_function_is_linear = false;
+
+    /**
+     * Specify whether the slow implicit part is linear and time independent.
+     */
+    bool implicit_function_is_time_independent = false;
+
+    /**
+     * Maximum number of iterations of the nonlinear solver.
+     */
+    unsigned int maximum_non_linear_iterations = 10;
+
+    /**
+     * Number of subspace vectors for Anderson acceleration of the packaged
+     * SUNDIALS fixed-point solver.
+     */
+    int anderson_acceleration_subspace = 3;
+
+    /**
+     * Name of the time step controller passed to
+     * ARKodeSetAdaptControllerByName(), e.g., `"I"`, `"PI"`, `"PID"`,
+     * `"ImExGus"`. If empty, the ARKODE default is used. Other controllers,
+     * such as SUNAdaptController_MRIHTol(), can be set in custom_setup().
+     */
+    std::string controller;
+
+    /**
+     * Add all parameters to the given ParameterHandler object.
+     */
+    void
+    add_parameters(ParameterHandler &prm)
+    {
+      prm.add_parameter("Coupling table", coupling_table);
+      prm.add_parameter("Explicit Butcher table", explicit_butcher_table);
+      prm.add_parameter("Implicit Butcher table", implicit_butcher_table);
+      prm.add_parameter("Implicit function is linear",
+                        implicit_function_is_linear);
+      prm.add_parameter("Implicit function is time independent",
+                        implicit_function_is_time_independent);
+      prm.add_parameter("Maximum number of nonlinear iterations",
+                        maximum_non_linear_iterations);
+      prm.add_parameter("Anderson-acceleration subspace",
+                        anderson_acceleration_subspace);
+      prm.add_parameter("Adaptivity controller", controller);
+    }
+  };
+
+
+  /**
+   * Base class of the multirate infinitesimal (MRI) steppers MRIStepper and
+   * ExtSTSStepper. It holds the callbacks of the slow part of the problem
+   * that are integrated by MRIStep, which are described below.
+   *
+   * @note MRIStep does not support a mass matrix. A lumped mass matrix has to
+   *   be applied inside the right-hand sides.
+   */
+  template <typename VectorType>
+  class MRIStepperBase : public ARKodeStepper<VectorType>
+  {
+  public:
+    /**
+     * A function object that computes the explicit slow part of the IVP right
+     * hand side. Sets $explicit\_f = f_E(t, y)$.
+     *
+     * @note This variable represents a
+     * @ref GlossUserProvidedCallBack "user provided callback".
+     * See there for a description of how to deal with errors and other
+     * requirements and conventions. In particular, ARKode can deal
+     * with "recoverable" errors in some circumstances, so callbacks
+     * can throw exceptions of type RecoverableUserCallbackError.
+     */
+    std::function<
+      void(const double t, const VectorType &y, VectorType &explicit_f)>
+      explicit_function;
+
+    /**
+     * A function object that computes the implicit slow part of the IVP right
+     * hand side. Sets $implicit\_f = f_I(t, y)$.
+     *
+     * @note This variable represents a
+     * @ref GlossUserProvidedCallBack "user provided callback".
+     * See there for a description of how to deal with errors and other
+     * requirements and conventions. In particular, ARKode can deal
+     * with "recoverable" errors in some circumstances, so callbacks
+     * can throw exceptions of type RecoverableUserCallbackError.
+     */
+    std::function<void(const double t, const VectorType &y, VectorType &res)>
+      implicit_function;
+
+    /**
+     * Product of the Jacobian of implicit_function() with a vector. See
+     * ARKStepper::jacobian_times_vector for the arguments.
+     */
+    std::function<void(const VectorType &v,
+                       VectorType       &Jv,
+                       const double      t,
+                       const VectorType &y,
+                       const VectorType &fy)>
+      jacobian_times_vector;
+
+    /**
+     * Setup of jacobian_times_vector(). See
+     * ARKStepper::jacobian_times_vector_setup for the arguments.
+     */
+    std::function<
+      void(const double t, const VectorType &y, const VectorType &fy)>
+      jacobian_times_vector_setup;
+
+    /**
+     * Solver of the linearized system. See
+     * ARKStepper::solve_linearized_system. If it is not provided, a SUNDIALS
+     * packaged SPGMR solver is used.
+     */
+    LinearSolveFunction<VectorType> solve_linearized_system;
+
+    /**
+     * Preconditioner setup. See ARKStepper::jacobian_preconditioner_setup
+     * for the arguments.
+     */
+    std::function<void(const double      t,
+                       const VectorType &y,
+                       const VectorType &fy,
+                       const int         jok,
+                       int              &jcur,
+                       const double      gamma)>
+      jacobian_preconditioner_setup;
+
+    /**
+     * Preconditioner solve. See ARKStepper::jacobian_preconditioner_solve
+     * for the arguments.
+     */
+    std::function<void(const double      t,
+                       const VectorType &y,
+                       const VectorType &fy,
+                       const VectorType &r,
+                       VectorType       &z,
+                       const double      gamma,
+                       const double      tol,
+                       const int         lr)>
+      jacobian_preconditioner_solve;
+
+    /**
+     * A function object that users may supply and which is intended to
+     * perform custom settings on the MRIStep memory object @p arkode_mem. It
+     * is called at the end of all other set up, see ARKStepper::custom_setup.
+     */
+    std::function<void(void *arkode_mem)> custom_setup;
+
+  protected:
+    /**
+     * Constructor.
+     */
+    explicit MRIStepperBase(const MRIStepSlowData &slow_data);
+
+    /**
+     * Set the coupling table and the controller of @p arkode_mem as
+     * configured by MRIStepSlowData. Settings that are empty are left to
+     * SUNDIALS.
+     */
+    void
+    setup_coupling_and_controller(void *arkode_mem) const;
+
+    /**
+     * Set up the solvers of the slow implicit part in @p arkode_mem. `Context`
+     * is the type of the user data of @p arkode_mem, whose `stepper` member
+     * points to a derived object of this class. This function has to be
+     * called again after a resize because ARKODE does not resize the vectors
+     * of the solvers.
+     */
+    template <typename Context>
+    void
+    setup_slow_solver(void *arkode_mem, const VectorType &y);
+
+    /**
+     * Configuration of the slow part.
+     */
+    MRIStepSlowData slow_data;
+
+    /**
+     * Solvers of the slow implicit part. Base class members are destroyed
+     * after those of the derived classes, so the solvers outlive the ARKODE
+     * memory of the derived classes.
+     */
+    internal::ImplicitSolverStorage<VectorType> implicit_solver;
+  };
+
+
+  /**
+   * Wrapper for SUNDIALS' MRIStep (multirate infinitesimal) time-stepping
+   * module with an arbitrary inner integrator.
+   *
+   * The IVP is partitioned into a slow part,
+   * \f[
+   *   \dot y = f_E(t, y) + f_I(t, y) + f_F(t, y), \qquad y(t_0) = y_0,
+   * \f]
+   * where $f_E$ and $f_I$ are the explicit and implicit slow parts that
+   * MRIStep integrates with an (adaptive) outer step, and $f_F$ is the fast
+   * part that is integrated by the inner stepper over each stage interval of
+   * the outer step. The inner stepper can be an ARKStepper, ERKStepper,
+   * LSRKStepperSTS, LSRKStepperSSP, or again an MRIStepper or ExtSTSStepper.
+   * It has to be passed to the constructor and is not restarted by the user.
+   *
+   * The inner stepper is configured by its own callbacks and custom_setup().
+   * ARKode only sets the tolerances and the step size of this stepper, so the
+   * tolerances and either a fixed step or the adaptivity settings of the inner
+   * stepper have to be set in its custom_setup().
+   *
+   * @note The inner stepper is reset at the beginning of every stage of the
+   *   outer step. An adaptive inner stepper therefore ramps up its step size
+   *   in every stage. A fixed inner step size avoids that.
+   *
+   * @note This class is only available when deal.II is compiled against
+   *   SUNDIALS 7.9.0 or newer.
+   */
+  template <typename VectorType = Vector<double>>
+  class MRIStepper : public MRIStepperBase<VectorType>
+  {
+  public:
+    /**
+     * Additional parameters for the MRIStepper class.
+     */
+    class AdditionalData
+    {
+    public:
+      /**
+       * Constructor with a complete set of default values.
+       */
+      AdditionalData(const MRIStepSlowData &slow = MRIStepSlowData())
+        : slow(slow)
+      {}
+
+      /**
+       * Add all AdditionalData() parameters to the given ParameterHandler
+       * object.
+       */
+      void
+      add_parameters(ParameterHandler &prm)
+      {
+        prm.enter_subsection("Slow part");
+        slow.add_parameters(prm);
+        prm.leave_subsection();
+      }
+
+      /**
+       * Configuration of the slow part.
+       */
+      MRIStepSlowData slow;
+    };
+
+    /**
+     * Constructor.
+     *
+     * @param inner The stepper that integrates the fast part.
+     * @param data MRIStepper configuration data.
+     */
+    MRIStepper(std::shared_ptr<ARKodeStepper<VectorType>> inner,
+               const AdditionalData &data = AdditionalData());
+
+    void *
+    get_arkode_memory() const override;
+
+    /**
+     * Return the inner stepper.
+     */
+    std::shared_ptr<ARKodeStepper<VectorType>>
+    get_inner_stepper() const;
+
+  private:
+    using CallbackContext = typename ARKodeStepper<
+      VectorType>::template CallbackContext<MRIStepper<VectorType>>;
+
+    using ARKodeMemoryPtr = typename ARKodeStepper<VectorType>::ARKodeMemoryPtr;
+
+    using InnerStepperPtr =
+      std::unique_ptr<std::remove_pointer_t<MRIStepInnerStepper>,
+                      void (*)(MRIStepInnerStepper)>;
+
+    /**
+     * Attach this stepper and the inner stepper to the ARKode object that
+     * drives them, so that they share its SUNContext.
+     */
+    void
+    attach(std::exception_ptr               &pending_exception,
+           const internal::SharedSUNContext &context) override;
+
+    /**
+     * Rebuild the inner stepper and the MRIStep ARKODE memory.
+     */
+    void
+    reinit(double t0, const VectorType &y0) override;
+
+    /**
+     * Resize the inner stepper and then the MRIStep ARKODE memory in place.
+     */
+    void
+    resize(double t0, const VectorType &y0, double hscale) override;
+
+    /**
+     * The inner stepper. Declared first so that it is destroyed last.
+     */
+    std::shared_ptr<ARKodeStepper<VectorType>> inner;
+
+    /**
+     * Handle that lets MRIStep use the ARKODE memory of the inner stepper.
+     */
+    InnerStepperPtr inner_stepper;
+
+    /**
+     * MRIStep ARKODE memory object. It is destroyed before the inner stepper
+     * handle that it refers to.
+     */
+    ARKodeMemoryPtr arkode_mem;
+
+    /**
+     * Callback context of the slow functions.
+     */
+    CallbackContext callback_ctx;
+  };
+
+
+  /**
+   * Wrapper for SUNDIALS' MRIStep with the built-in external
+   * super-time-stepping (ExtSTS) inner integrator.
+   *
+   * The IVP is partitioned into
+   * \f[
+   *   \dot y = f_D(t, y) + f_E(t, y) + f_I(t, y), \qquad y(t_0) = y_0,
+   * \f]
+   * where $f_D$ (sts_function()) is a stiff, mostly diffusive part that is
+   * integrated by one LSRK super-time-stepping step over each stage interval of
+   * the outer MRI step, and $f_E$ and $f_I$ are the explicit and implicit slow
+   * parts that are integrated by MRIStep with an adaptive step size. At least
+   * one of explicit_function() and implicit_function() must be provided.
+   * The default coupling of SUNDIALS is a second order embedded method.
+   *
+   * The dominant eigenvalue that the super-time-stepping method needs is
+   * obtained from dominant_eigenvalue_function(), which has to be provided.
+   *
+   * @note The built-in dominant eigenvalue estimator of SUNDIALS is not
+   *   supported because SUNDIALS 7.9.0 does not evaluate the right-hand side
+   *   at the start of the inner step before the estimator uses it.
+   *
+   * @note The step counter of the inner LSRK integrator that
+   *   AdditionalData::StsData::dom_eig_frequency refers to increases once per
+   *   stage of the outer step, not once per outer step.
+   *
+   * @note This class is only available when deal.II is compiled against
+   *   SUNDIALS 7.9.0 or newer.
+   */
+  template <typename VectorType = Vector<double>>
+  class ExtSTSStepper : public MRIStepperBase<VectorType>
+  {
+  public:
+    /**
+     * Configuration of the inner super-time-stepping integrator. The members
+     * have the meaning of the ones of LSRKStepperSTS::AdditionalData.
+     */
+    struct StsData
+    {
+      std::string  method_name;
+      unsigned int dom_eig_frequency = numbers::invalid_unsigned_int;
+      // 0 keeps the limit of ExtSTS, which is 10000 stages.
+      unsigned int max_num_stages = 0;
+
+      /**
+       * Add all parameters to the given ParameterHandler object.
+       */
+      void
+      add_parameters(ParameterHandler &prm)
+      {
+        prm.add_parameter("Method name", method_name);
+        prm.add_parameter("Dominant eigenvalue recomputation frequency",
+                          dom_eig_frequency);
+        prm.add_parameter("Maximum number of stages", max_num_stages);
+      }
+    };
+
+    /**
+     * Additional parameters for the ExtSTSStepper class.
+     */
+    class AdditionalData
+    {
+    public:
+      /**
+       * Add all AdditionalData() parameters to the given ParameterHandler
+       * object.
+       */
+      void
+      add_parameters(ParameterHandler &prm)
+      {
+        prm.enter_subsection("Slow part");
+        slow.add_parameters(prm);
+        prm.leave_subsection();
+        prm.enter_subsection("STS part");
+        sts.add_parameters(prm);
+        prm.leave_subsection();
+      }
+
+      /**
+       * Configuration of the slow part.
+       */
+      MRIStepSlowData slow;
+
+      /**
+       * Configuration of the inner super-time-stepping integrator.
+       */
+      StsData sts;
+    };
+
+    /**
+     * Constructor.
+     *
+     * @param data ExtSTSStepper configuration data.
+     */
+    ExtSTSStepper(const AdditionalData &data = AdditionalData());
+
+    void *
+    get_arkode_memory() const override;
+
+    /**
+     * Provide the ARKODE memory of the inner LSRK integrator, for instance to
+     * query its statistics. It is owned by the MRIStep memory.
+     */
+    void *
+    get_sts_memory() const;
+
+    /**
+     * A function object that computes the part $f_D$ that is integrated by
+     * super-time-stepping. Sets $explicit\_f = f_D(t, y)$. It has to be
+     * provided.
+     *
+     * @note This variable represents a
+     * @ref GlossUserProvidedCallBack "user provided callback".
+     * See there for a description of how to deal with errors and other
+     * requirements and conventions. In particular, ARKode can deal
+     * with "recoverable" errors in some circumstances, so callbacks
+     * can throw exceptions of type RecoverableUserCallbackError.
+     */
+    std::function<
+      void(const double t, const VectorType &y, VectorType &explicit_f)>
+      sts_function;
+
+    /**
+     * A function object that returns an estimate of the dominant eigenvalue of
+     * the Jacobian of sts_function(). It has to be provided, see
+     * LSRKStepperSTS::dominant_eigenvalue_function for the arguments.
+     */
+    std::function<std::complex<double>(const double      t,
+                                       const VectorType &y,
+                                       const VectorType &f)>
+      dominant_eigenvalue_function;
+
+    /**
+     * A function object that users may supply to perform custom settings on
+     * the ARKODE memory of the inner LSRK integrator, see get_sts_memory().
+     * It is called after custom_setup().
+     */
+    std::function<void(void *sts_mem)> sts_custom_setup;
+
+  private:
+    using CallbackContext = typename ARKodeStepper<
+      VectorType>::template CallbackContext<ExtSTSStepper<VectorType>>;
+
+    using ARKodeMemoryPtr = typename ARKodeStepper<VectorType>::ARKodeMemoryPtr;
+
+    /**
+     * Rebuild the ARKODE memory.
+     */
+    void
+    reinit(double t0, const VectorType &y0) override;
+
+    /**
+     * Resize the MRIStep and the inner LSRK ARKODE memory in place.
+     */
+    void
+    resize(double t0, const VectorType &y0, double hscale) override;
+
+    /**
+     * ExtSTSStepper configuration data.
+     */
+    AdditionalData data;
+
+    /**
+     * MRIStep ARKODE memory object, which owns the inner LSRK integrator.
+     */
+    ARKodeMemoryPtr arkode_mem;
+
+    /**
+     * ARKODE memory of the inner LSRK integrator. Owned by arkode_mem.
+     */
+    void *sts_mem = nullptr;
+
+    /**
+     * Callback context of all functions.
+     */
+    CallbackContext callback_ctx;
+  };
+
+#  endif // DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
 
 } // namespace SUNDIALS
 

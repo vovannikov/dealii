@@ -1,0 +1,4 @@
+
+DEAL::Error decreases: true
+DEAL::Observed order is at least 1.8: true
+DEAL::Adaptive error is below 1e-4: true

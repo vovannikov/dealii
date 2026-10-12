@@ -1,0 +1,4 @@
+
+DEAL::Fixed outer step, observed order is at least 1.8: true
+DEAL::Adaptive outer step, fixed inner step, error is below 1e-4: true
+DEAL::Adaptive outer step, adaptive inner step, error is below 1e-4: true

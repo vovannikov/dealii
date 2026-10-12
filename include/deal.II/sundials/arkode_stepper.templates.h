@@ -37,6 +37,14 @@
 #  if DEAL_II_SUNDIALS_VERSION_GTE(7, 5, 0)
 #    include <sundomeigest/sundomeigest_power.h>
 #  endif
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+#    include <arkode/arkode_butcher_dirk.h>
+#    include <arkode/arkode_butcher_erk.h>
+#    include <arkode/arkode_mristep.h>
+#  endif
+#  include <sunlinsol/sunlinsol_spgmr.h>
+#  include <sunnonlinsol/sunnonlinsol_fixedpoint.h>
+
 #  include <iostream>
 
 #endif // DEAL_II_WITH_SUNDIALS
@@ -47,9 +55,356 @@ DEAL_II_NAMESPACE_OPEN
 
 namespace SUNDIALS
 {
+  namespace internal
+  {
+    /**
+     * Right-hand side callback that evaluates the function object `Function`,
+     * a data member of `Context::stepper`.
+     */
+    template <typename VectorType, typename Context, auto Function>
+    int
+    rhs_callback(SUNDIALS::realtype tt,
+                 N_Vector           yy,
+                 N_Vector           yp,
+                 void              *user_data)
+    {
+      Assert(user_data != nullptr, ExcInternalError());
+      auto &callback_ctx = *static_cast<Context *>(user_data);
+
+      auto *src_yy = unwrap_nvector_const<VectorType>(yy);
+      auto *dst_yp = unwrap_nvector<VectorType>(yp);
+
+      return Utilities::call_and_possibly_capture_exception(
+        callback_ctx.stepper->*Function,
+        *callback_ctx.pending_exception,
+        tt,
+        *src_yy,
+        *dst_yp);
+    }
+
+
+
+    /**
+     * Options of setup_implicit_solver().
+     */
+    struct ImplicitSolverOptions
+    {
+      bool is_linear                = false;
+      bool is_time_independent      = false;
+      int  max_nonlinear_iterations = 10;
+      int  anderson_subspace        = 3;
+    };
+
+
+
+    inline int
+    set_linear_solver(void *arkode_mem, SUNLinearSolver solver)
+    {
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
+      return ARKodeSetLinearSolver(arkode_mem, solver, nullptr);
+#  else
+      return ARKStepSetLinearSolver(arkode_mem, solver, nullptr);
+#  endif
+    }
+
+    inline int
+    set_jacobian_times_vector(void                *arkode_mem,
+                              ARKLsJacTimesSetupFn setup,
+                              ARKLsJacTimesVecFn   product)
+    {
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
+      return ARKodeSetJacTimes(arkode_mem, setup, product);
+#  else
+      return ARKStepSetJacTimes(arkode_mem, setup, product);
+#  endif
+    }
+
+    inline int
+    set_preconditioner(void            *arkode_mem,
+                       ARKLsPrecSetupFn setup,
+                       ARKLsPrecSolveFn solve)
+    {
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
+      return ARKodeSetPreconditioner(arkode_mem, setup, solve);
+#  else
+      return ARKStepSetPreconditioner(arkode_mem, setup, solve);
+#  endif
+    }
+
+    inline int
+    set_linear(void *arkode_mem, int time_dependent)
+    {
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
+      return ARKodeSetLinear(arkode_mem, time_dependent);
+#  else
+      return ARKStepSetLinear(arkode_mem, time_dependent);
+#  endif
+    }
+
+    inline int
+    set_nonlinear_solver(void *arkode_mem, SUNNonlinearSolver solver)
+    {
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
+      return ARKodeSetNonlinearSolver(arkode_mem, solver);
+#  else
+      return ARKStepSetNonlinearSolver(arkode_mem, solver);
+#  endif
+    }
+
+    inline int
+    set_max_nonlinear_iterations(void *arkode_mem, int max_iterations)
+    {
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
+      return ARKodeSetMaxNonlinIters(arkode_mem, max_iterations);
+#  else
+      return ARKStepSetMaxNonlinIters(arkode_mem, max_iterations);
+#  endif
+    }
+
+
+
+    /**
+     * Set up the (non)linear solver and preconditioners of the implicit part
+     * in the ARKODE memory object based on the function objects of @p stepper.
+     * The function objects are called with the user data of ARKODE, which has
+     * to be a `Context` whose `stepper` member is a pointer to @p stepper.
+     *
+     * @param solution The solution vector which is used as a template to create
+     *   new vectors.
+     */
+    template <typename VectorType, typename Context, typename Stepper>
+    void
+    setup_implicit_solver(void                              *arkode_mem,
+                          const Stepper                     &stepper,
+                          const VectorType                  &solution,
+                          const InvocationContext           &inv_ctx,
+                          const ImplicitSolverOptions       &options,
+                          ImplicitSolverStorage<VectorType> &storage)
+    {
+      // no point in setting up a solver when there is no linear system
+      if (!stepper.implicit_function)
+        return;
+
+      int status;
+      (void)status;
+      // Initialize solver
+      // currently only iterative linear solvers are supported
+      if (stepper.jacobian_times_vector)
+        {
+          SUNLinearSolver sun_linear_solver;
+
+          // The solvers of the previous setup are only replaced after ARKODE
+          // uses the new ones.
+          std::unique_ptr<LinearSolverWrapper<VectorType>> new_linear_solver;
+          SUNLinearSolverPtr new_default_linear_solver(nullptr,
+                                                       free_linear_solver);
+          if (stepper.solve_linearized_system)
+            {
+              new_linear_solver =
+                std::make_unique<LinearSolverWrapper<VectorType>>(
+                  stepper.solve_linearized_system,
+                  inv_ctx.pending_exception
+#  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
+                  ,
+                  inv_ctx.arkode_ctx
+#  endif
+                );
+              sun_linear_solver = *new_linear_solver;
+            }
+          else
+            {
+              // use default solver from SUNDIALS
+              // TODO give user options
+              auto y_template = make_nvector_view(solution
+#  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
+                                                  ,
+                                                  inv_ctx.arkode_ctx
+#  endif
+              );
+#  if DEAL_II_SUNDIALS_VERSION_LT(6, 0, 0)
+              new_default_linear_solver.reset(
+                SUNLinSol_SPGMR(y_template,
+                                PREC_NONE,
+                                0 /*krylov subvectors, 0 uses default*/));
+#  else
+              new_default_linear_solver.reset(
+                SUNLinSol_SPGMR(y_template,
+                                SUN_PREC_NONE,
+                                0 /*krylov subvectors, 0 uses default*/,
+                                inv_ctx.arkode_ctx));
+#  endif
+              sun_linear_solver = new_default_linear_solver.get();
+            }
+          status = set_linear_solver(arkode_mem, sun_linear_solver);
+          AssertARKode(status);
+
+          storage.linear_solver         = std::move(new_linear_solver);
+          storage.default_linear_solver = std::move(new_default_linear_solver);
+
+          auto jacobian_times_vector_callback = [](N_Vector           v,
+                                                   N_Vector           Jv,
+                                                   SUNDIALS::realtype t,
+                                                   N_Vector           y,
+                                                   N_Vector           fy,
+                                                   void              *user_data,
+                                                   N_Vector) -> int {
+            Assert(user_data != nullptr, ExcInternalError());
+            auto &callback_ctx = *static_cast<Context *>(user_data);
+
+            auto *src_v  = unwrap_nvector_const<VectorType>(v);
+            auto *src_y  = unwrap_nvector_const<VectorType>(y);
+            auto *src_fy = unwrap_nvector_const<VectorType>(fy);
+
+            auto *dst_Jv = unwrap_nvector<VectorType>(Jv);
+
+            return Utilities::call_and_possibly_capture_exception(
+              callback_ctx.stepper->jacobian_times_vector,
+              *callback_ctx.pending_exception,
+              *src_v,
+              *dst_Jv,
+              t,
+              *src_y,
+              *src_fy);
+          };
+
+          auto jacobian_times_vector_setup_callback =
+            [](SUNDIALS::realtype t,
+               N_Vector           y,
+               N_Vector           fy,
+               void              *user_data) -> int {
+            Assert(user_data != nullptr, ExcInternalError());
+            auto &callback_ctx = *static_cast<Context *>(user_data);
+
+            auto *src_y  = unwrap_nvector_const<VectorType>(y);
+            auto *src_fy = unwrap_nvector_const<VectorType>(fy);
+
+            return Utilities::call_and_possibly_capture_exception(
+              callback_ctx.stepper->jacobian_times_vector_setup,
+              *callback_ctx.pending_exception,
+              t,
+              *src_y,
+              *src_fy);
+          };
+          status =
+            set_jacobian_times_vector(arkode_mem,
+                                      stepper.jacobian_times_vector_setup ?
+                                        jacobian_times_vector_setup_callback :
+                                        ARKLsJacTimesSetupFn(nullptr),
+                                      jacobian_times_vector_callback);
+          AssertARKode(status);
+          if (stepper.jacobian_preconditioner_solve)
+            {
+              auto solve_with_jacobian_callback = [](SUNDIALS::realtype t,
+                                                     N_Vector           y,
+                                                     N_Vector           fy,
+                                                     N_Vector           r,
+                                                     N_Vector           z,
+                                                     SUNDIALS::realtype gamma,
+                                                     SUNDIALS::realtype delta,
+                                                     int                lr,
+                                                     void *user_data) -> int {
+                Assert(user_data != nullptr, ExcInternalError());
+                auto &callback_ctx = *static_cast<Context *>(user_data);
+
+                auto *src_y  = unwrap_nvector_const<VectorType>(y);
+                auto *src_fy = unwrap_nvector_const<VectorType>(fy);
+                auto *src_r  = unwrap_nvector_const<VectorType>(r);
+
+                auto *dst_z = unwrap_nvector<VectorType>(z);
+
+                return Utilities::call_and_possibly_capture_exception(
+                  callback_ctx.stepper->jacobian_preconditioner_solve,
+                  *callback_ctx.pending_exception,
+                  t,
+                  *src_y,
+                  *src_fy,
+                  *src_r,
+                  *dst_z,
+                  gamma,
+                  delta,
+                  lr);
+              };
+
+              auto jacobian_solver_setup_callback =
+                [](SUNDIALS::realtype  t,
+                   N_Vector            y,
+                   N_Vector            fy,
+                   SUNDIALS::booltype  jok,
+                   SUNDIALS::booltype *jcurPtr,
+                   SUNDIALS::realtype  gamma,
+                   void               *user_data) -> int {
+                Assert(user_data != nullptr, ExcInternalError());
+                auto &callback_ctx = *static_cast<Context *>(user_data);
+
+                auto *src_y  = unwrap_nvector_const<VectorType>(y);
+                auto *src_fy = unwrap_nvector_const<VectorType>(fy);
+
+                return Utilities::call_and_possibly_capture_exception(
+                  callback_ctx.stepper->jacobian_preconditioner_setup,
+                  *callback_ctx.pending_exception,
+                  t,
+                  *src_y,
+                  *src_fy,
+                  jok,
+                  *jcurPtr,
+                  gamma);
+              };
+
+              status =
+                set_preconditioner(arkode_mem,
+                                   stepper.jacobian_preconditioner_setup ?
+                                     jacobian_solver_setup_callback :
+                                     ARKLsPrecSetupFn(nullptr),
+                                   solve_with_jacobian_callback);
+              AssertARKode(status);
+            }
+          if (options.is_linear)
+            {
+              status =
+                set_linear(arkode_mem, options.is_time_independent ? 0 : 1);
+              AssertARKode(status);
+            }
+        }
+      else
+        {
+          auto y_template = make_nvector_view(solution
+#  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
+                                              ,
+                                              inv_ctx.arkode_ctx
+#  endif
+          );
+
+#  if DEAL_II_SUNDIALS_VERSION_LT(6, 0, 0)
+          SUNNonlinearSolverPtr new_fixed_point_solver(
+            SUNNonlinSol_FixedPoint(y_template, options.anderson_subspace),
+            free_nonlinear_solver);
+#  else
+          SUNNonlinearSolverPtr new_fixed_point_solver(
+            SUNNonlinSol_FixedPoint(y_template,
+                                    options.anderson_subspace,
+                                    inv_ctx.arkode_ctx),
+            free_nonlinear_solver);
+#  endif
+
+          status =
+            set_nonlinear_solver(arkode_mem, new_fixed_point_solver.get());
+          AssertARKode(status);
+
+          storage.fixed_point_solver = std::move(new_fixed_point_solver);
+        }
+
+      status = set_max_nonlinear_iterations(arkode_mem,
+                                            options.max_nonlinear_iterations);
+      AssertARKode(status);
+    }
+  } // namespace internal
+
+
+
   template <typename VectorType>
   ARKStepper<VectorType>::ARKStepper(const AdditionalData &data)
     : data(data)
+    , default_mass_solver(nullptr, internal::free_linear_solver)
     , arkode_mem(nullptr, [](void *mem) {
       if (mem)
         ARKStepFree(&mem);
@@ -85,50 +440,12 @@ namespace SUNDIALS
     // All objects of the previous invocation have to be destroyed before new
     // ones are created with the same context.
     arkode_mem.reset();
-    fixed_point_solver.reset();
+    implicit_solver.reset();
     default_mass_solver.reset();
-    default_linear_solver.reset();
     mass_solver.reset();
-    linear_solver.reset();
 
     Assert(explicit_function || implicit_function,
            ExcFunctionNotProvided("explicit_function || implicit_function"));
-
-    const auto explicit_function_callback = [](SUNDIALS::realtype tt,
-                                               N_Vector           yy,
-                                               N_Vector           yp,
-                                               void *user_data) -> int {
-      Assert(user_data != nullptr, ExcInternalError());
-      auto &callback_ctx = *static_cast<CallbackContext *>(user_data);
-
-      auto *src_yy = internal::unwrap_nvector_const<VectorType>(yy);
-      auto *dst_yp = internal::unwrap_nvector<VectorType>(yp);
-
-      return Utilities::call_and_possibly_capture_exception(
-        callback_ctx.stepper->explicit_function,
-        *callback_ctx.pending_exception,
-        tt,
-        *src_yy,
-        *dst_yp);
-    };
-
-    const auto implicit_function_callback = [](SUNDIALS::realtype tt,
-                                               N_Vector           yy,
-                                               N_Vector           yp,
-                                               void *user_data) -> int {
-      Assert(user_data != nullptr, ExcInternalError());
-      auto &callback_ctx = *static_cast<CallbackContext *>(user_data);
-
-      auto *src_yy = internal::unwrap_nvector_const<VectorType>(yy);
-      auto *dst_yp = internal::unwrap_nvector<VectorType>(yp);
-
-      return Utilities::call_and_possibly_capture_exception(
-        callback_ctx.stepper->implicit_function,
-        *callback_ctx.pending_exception,
-        tt,
-        *src_yy,
-        *dst_yp);
-    };
 
     // just a view on the memory in solution, all write operations on yy by
     // ARKODE will automatically be mirrored to solution
@@ -141,8 +458,16 @@ namespace SUNDIALS
       );
 
     arkode_mem.reset(ARKStepCreate(
-      explicit_function ? explicit_function_callback : ARKRhsFn(nullptr),
-      implicit_function ? implicit_function_callback : ARKRhsFn(nullptr),
+      explicit_function ?
+        &internal::rhs_callback<VectorType,
+                                CallbackContext,
+                                &ARKStepper<VectorType>::explicit_function> :
+        ARKRhsFn(nullptr),
+      implicit_function ?
+        &internal::rhs_callback<VectorType,
+                                CallbackContext,
+                                &ARKStepper<VectorType>::implicit_function> :
+        ARKRhsFn(nullptr),
       t0,
       initial_condition_nvector
 #  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
@@ -197,15 +522,13 @@ namespace SUNDIALS
   {
     Assert(arkode_mem != nullptr, ExcInternalError());
 
-    const auto inv_ctx = this->invocation_context();
-    (void)inv_ctx;
-
-    const auto y0_nvector = internal::make_nvector_view(y0
+    const auto y0_nvector =
+      internal::make_nvector_view(y0
 #  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
-                                                        ,
-                                                        inv_ctx.arkode_ctx
+                                  ,
+                                  this->invocation_context().arkode_ctx
 #  endif
-    );
+      );
 
     const int status =
 #  if DEAL_II_SUNDIALS_VERSION_GTE(7, 1, 0)
@@ -230,203 +553,19 @@ namespace SUNDIALS
   void
   ARKStepper<VectorType>::setup_system_solver(const VectorType &solution)
   {
-    // no point in setting up a solver when there is no linear system
-    if (!implicit_function)
-      return;
+    internal::ImplicitSolverOptions options;
+    options.is_linear           = data.implicit_function_is_linear;
+    options.is_time_independent = data.implicit_function_is_time_independent;
+    options.max_nonlinear_iterations = data.maximum_non_linear_iterations;
+    options.anderson_subspace        = data.anderson_acceleration_subspace;
 
-    const auto inv_ctx = this->invocation_context();
-
-    int status;
-    (void)status;
-    // Initialize solver
-    // currently only iterative linear solvers are supported
-    if (jacobian_times_vector)
-      {
-        SUNLinearSolver sun_linear_solver;
-
-        // The solvers of the previous setup are only replaced after ARKODE
-        // uses the new ones.
-        std::optional<internal::LinearSolverWrapper<VectorType>>
-                                                      new_linear_solver;
-        std::optional<internal::SundialsLinearSolver> new_default_linear_solver;
-        if (solve_linearized_system)
-          {
-            new_linear_solver.emplace(solve_linearized_system,
-                                      inv_ctx.pending_exception
-#  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
-                                      ,
-                                      inv_ctx.arkode_ctx
-#  endif
-            );
-            sun_linear_solver = *new_linear_solver;
-          }
-        else
-          {
-            // use default solver from SUNDIALS
-            // TODO give user options
-            auto y_template = internal::make_nvector_view(solution
-#  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
-                                                          ,
-                                                          inv_ctx.arkode_ctx
-#  endif
-            );
-            new_default_linear_solver.emplace(
-              internal::make_spgmr_linear_solver(y_template, inv_ctx));
-            sun_linear_solver = *new_default_linear_solver;
-          }
-        status =
-          ARKStepSetLinearSolver(arkode_mem.get(), sun_linear_solver, nullptr);
-        AssertARKode(status);
-
-        linear_solver         = std::move(new_linear_solver);
-        default_linear_solver = std::move(new_default_linear_solver);
-
-        auto jacobian_times_vector_callback = [](N_Vector           v,
-                                                 N_Vector           Jv,
-                                                 SUNDIALS::realtype t,
-                                                 N_Vector           y,
-                                                 N_Vector           fy,
-                                                 void              *user_data,
-                                                 N_Vector) -> int {
-          Assert(user_data != nullptr, ExcInternalError());
-          auto &callback_ctx = *static_cast<CallbackContext *>(user_data);
-
-          auto *src_v  = internal::unwrap_nvector_const<VectorType>(v);
-          auto *src_y  = internal::unwrap_nvector_const<VectorType>(y);
-          auto *src_fy = internal::unwrap_nvector_const<VectorType>(fy);
-
-          auto *dst_Jv = internal::unwrap_nvector<VectorType>(Jv);
-
-          return Utilities::call_and_possibly_capture_exception(
-            callback_ctx.stepper->jacobian_times_vector,
-            *callback_ctx.pending_exception,
-            *src_v,
-            *dst_Jv,
-            t,
-            *src_y,
-            *src_fy);
-        };
-
-        auto jacobian_times_vector_setup_callback = [](SUNDIALS::realtype t,
-                                                       N_Vector           y,
-                                                       N_Vector           fy,
-                                                       void *user_data) -> int {
-          Assert(user_data != nullptr, ExcInternalError());
-          auto &callback_ctx = *static_cast<CallbackContext *>(user_data);
-
-          auto *src_y  = internal::unwrap_nvector_const<VectorType>(y);
-          auto *src_fy = internal::unwrap_nvector_const<VectorType>(fy);
-
-          return Utilities::call_and_possibly_capture_exception(
-            callback_ctx.stepper->jacobian_times_vector_setup,
-            *callback_ctx.pending_exception,
-            t,
-            *src_y,
-            *src_fy);
-        };
-        status = ARKStepSetJacTimes(arkode_mem.get(),
-                                    jacobian_times_vector_setup ?
-                                      jacobian_times_vector_setup_callback :
-                                      ARKLsJacTimesSetupFn(nullptr),
-                                    jacobian_times_vector_callback);
-        AssertARKode(status);
-        if (jacobian_preconditioner_solve)
-          {
-            auto solve_with_jacobian_callback = [](SUNDIALS::realtype t,
-                                                   N_Vector           y,
-                                                   N_Vector           fy,
-                                                   N_Vector           r,
-                                                   N_Vector           z,
-                                                   SUNDIALS::realtype gamma,
-                                                   SUNDIALS::realtype delta,
-                                                   int                lr,
-                                                   void *user_data) -> int {
-              Assert(user_data != nullptr, ExcInternalError());
-              auto &callback_ctx = *static_cast<CallbackContext *>(user_data);
-
-              auto *src_y  = internal::unwrap_nvector_const<VectorType>(y);
-              auto *src_fy = internal::unwrap_nvector_const<VectorType>(fy);
-              auto *src_r  = internal::unwrap_nvector_const<VectorType>(r);
-
-              auto *dst_z = internal::unwrap_nvector<VectorType>(z);
-
-              return Utilities::call_and_possibly_capture_exception(
-                callback_ctx.stepper->jacobian_preconditioner_solve,
-                *callback_ctx.pending_exception,
-                t,
-                *src_y,
-                *src_fy,
-                *src_r,
-                *dst_z,
-                gamma,
-                delta,
-                lr);
-            };
-
-            auto jacobian_solver_setup_callback =
-              [](SUNDIALS::realtype  t,
-                 N_Vector            y,
-                 N_Vector            fy,
-                 SUNDIALS::booltype  jok,
-                 SUNDIALS::booltype *jcurPtr,
-                 SUNDIALS::realtype  gamma,
-                 void               *user_data) -> int {
-              Assert(user_data != nullptr, ExcInternalError());
-              auto &callback_ctx = *static_cast<CallbackContext *>(user_data);
-
-              auto *src_y  = internal::unwrap_nvector_const<VectorType>(y);
-              auto *src_fy = internal::unwrap_nvector_const<VectorType>(fy);
-
-              return Utilities::call_and_possibly_capture_exception(
-                callback_ctx.stepper->jacobian_preconditioner_setup,
-                *callback_ctx.pending_exception,
-                t,
-                *src_y,
-                *src_fy,
-                jok,
-                *jcurPtr,
-                gamma);
-            };
-
-            status = ARKStepSetPreconditioner(arkode_mem.get(),
-                                              jacobian_preconditioner_setup ?
-                                                jacobian_solver_setup_callback :
-                                                ARKLsPrecSetupFn(nullptr),
-                                              solve_with_jacobian_callback);
-            AssertARKode(status);
-          }
-        if (data.implicit_function_is_linear)
-          {
-            status =
-              ARKStepSetLinear(arkode_mem.get(),
-                               data.implicit_function_is_time_independent ? 0 :
-                                                                            1);
-            AssertARKode(status);
-          }
-      }
-    else
-      {
-        auto y_template = internal::make_nvector_view(solution
-#  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
-                                                      ,
-                                                      inv_ctx.arkode_ctx
-#  endif
-        );
-
-        auto new_fixed_point_solver =
-          internal::make_fixed_point_nonlinear_solver(
-            y_template, data.anderson_acceleration_subspace, inv_ctx);
-
-        status =
-          ARKStepSetNonlinearSolver(arkode_mem.get(), new_fixed_point_solver);
-        AssertARKode(status);
-
-        fixed_point_solver = std::move(new_fixed_point_solver);
-      }
-
-    status = ARKStepSetMaxNonlinIters(arkode_mem.get(),
-                                      data.maximum_non_linear_iterations);
-    AssertARKode(status);
+    internal::setup_implicit_solver<VectorType, CallbackContext>(
+      arkode_mem.get(),
+      *this,
+      solution,
+      this->invocation_context(),
+      options,
+      implicit_solver);
   }
 
 
@@ -446,9 +585,10 @@ namespace SUNDIALS
 
         // The solvers of the previous setup are only replaced after ARKODE
         // uses the new ones.
-        std::optional<internal::LinearSolverWrapper<VectorType>>
-                                                      new_mass_solver;
-        std::optional<internal::SundialsLinearSolver> new_default_mass_solver;
+        std::unique_ptr<internal::LinearSolverWrapper<VectorType>>
+                                     new_mass_solver;
+        internal::SUNLinearSolverPtr new_default_mass_solver(
+          nullptr, internal::free_linear_solver);
         if (solve_mass)
           {
             new_mass_solver.emplace(solve_mass,
@@ -1188,6 +1328,407 @@ namespace SUNDIALS
   }
 
 #  endif // DEAL_II_SUNDIALS_VERSION_GTE(7, 2, 0)
+
+
+#  if DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
+
+  // ---------------------------------------------------------------------------
+  // MRIStepperBase implementation
+  // ---------------------------------------------------------------------------
+
+  template <typename VectorType>
+  MRIStepperBase<VectorType>::MRIStepperBase(const MRIStepSlowData &slow_data)
+    : slow_data(slow_data)
+  {
+    const unsigned int n_tables = !slow_data.coupling_table.empty() +
+                                  !slow_data.explicit_butcher_table.empty() +
+                                  !slow_data.implicit_butcher_table.empty();
+    AssertThrow(n_tables <= 1,
+                ExcMessage("At most one of the coupling table, the explicit "
+                           "Butcher table and the implicit Butcher table may "
+                           "be specified."));
+  }
+
+
+
+  template <typename VectorType>
+  void
+  MRIStepperBase<VectorType>::setup_coupling_and_controller(
+    void *arkode_mem) const
+  {
+    MRIStepCoupling coupling = nullptr;
+
+    if (!slow_data.coupling_table.empty())
+      {
+        coupling =
+          MRIStepCoupling_LoadTableByName(slow_data.coupling_table.c_str());
+        AssertThrow(coupling != nullptr,
+                    ExcMessage("MRIStepCoupling_LoadTableByName could not "
+                               "load a table named '" +
+                               slow_data.coupling_table + "'."));
+      }
+    else if (!slow_data.explicit_butcher_table.empty() ||
+             !slow_data.implicit_butcher_table.empty())
+      {
+        const bool is_explicit  = !slow_data.explicit_butcher_table.empty();
+        const std::string &name = is_explicit ?
+                                    slow_data.explicit_butcher_table :
+                                    slow_data.implicit_butcher_table;
+
+        ARKodeButcherTable table =
+          is_explicit ? ARKodeButcherTable_LoadERKByName(name.c_str()) :
+                        ARKodeButcherTable_LoadDIRKByName(name.c_str());
+        AssertThrow(table != nullptr,
+                    ExcMessage("The Butcher table '" + name +
+                               "' could not be loaded."));
+        coupling = MRIStepCoupling_MIStoMRI(table, table->q, table->p);
+        ARKodeButcherTable_Free(table);
+        AssertThrow(coupling != nullptr,
+                    ExcMessage("The Butcher table '" + name +
+                               "' cannot be converted to an MRI coupling "
+                               "table. Adaptive steps require a table with an "
+                               "embedding."));
+      }
+
+    int status = ARK_SUCCESS;
+    if (coupling != nullptr)
+      {
+        status = MRIStepSetCoupling(arkode_mem, coupling);
+        MRIStepCoupling_Free(coupling);
+        AssertARKode(status);
+      }
+
+    if (!slow_data.controller.empty())
+      {
+        status = ARKodeSetAdaptControllerByName(arkode_mem,
+                                                slow_data.controller.c_str());
+        AssertARKode(status);
+      }
+    (void)status;
+  }
+
+
+
+  template <typename VectorType>
+  template <typename Context>
+  void
+  MRIStepperBase<VectorType>::setup_slow_solver(void             *arkode_mem,
+                                                const VectorType &y)
+  {
+    internal::ImplicitSolverOptions options;
+    options.is_linear = slow_data.implicit_function_is_linear;
+    options.is_time_independent =
+      slow_data.implicit_function_is_time_independent;
+    options.max_nonlinear_iterations = slow_data.maximum_non_linear_iterations;
+    options.anderson_subspace        = slow_data.anderson_acceleration_subspace;
+
+    internal::setup_implicit_solver<VectorType, Context>(
+      arkode_mem,
+      *this,
+      y,
+      this->invocation_context(),
+      options,
+      implicit_solver);
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // MRIStepper implementation
+  // ---------------------------------------------------------------------------
+
+  template <typename VectorType>
+  MRIStepper<VectorType>::MRIStepper(
+    std::shared_ptr<ARKodeStepper<VectorType>> inner,
+    const AdditionalData                      &data)
+    : MRIStepperBase<VectorType>(data.slow)
+    , inner(inner)
+    , inner_stepper(nullptr,
+                    [](MRIStepInnerStepper s) {
+                      if (s)
+                        MRIStepInnerStepper_Free(&s);
+                    })
+    , arkode_mem(nullptr, [](void *mem) {
+      if (mem)
+        ARKodeFree(&mem);
+    })
+  {
+    AssertThrow(this->inner != nullptr,
+                ExcMessage("MRIStepper requires an inner stepper."));
+  }
+
+
+  template <typename VectorType>
+  void
+  MRIStepper<VectorType>::attach(std::exception_ptr &pending_exception,
+                                 const internal::SharedSUNContext &context)
+  {
+    ARKodeStepper<VectorType>::attach(pending_exception, context);
+    inner->attach(pending_exception, context);
+  }
+
+
+  template <typename VectorType>
+  void
+  MRIStepper<VectorType>::reinit(double t0, const VectorType &y0)
+  {
+    const auto inv_ctx = this->invocation_context();
+
+    // The objects that refer to the inner stepper have to be destroyed before
+    // it is rebuilt.
+    arkode_mem.reset();
+    inner_stepper.reset();
+    this->implicit_solver.reset();
+
+    Assert(this->explicit_function || this->implicit_function,
+           ExcFunctionNotProvided("explicit_function || implicit_function"));
+
+    inner->reinit(t0, y0);
+
+    MRIStepInnerStepper raw = nullptr;
+    int                 status =
+      ARKodeCreateMRIStepInnerStepper(inner->get_arkode_memory(), &raw);
+    AssertThrow(status == ARK_SUCCESS,
+                ExcMessage("The inner stepper cannot be used by MRIStepper. "
+                           "It must support forcing, which is the case for "
+                           "ARKStepper, ERKStepper, LSRKStepperSTS, "
+                           "LSRKStepperSSP, MRIStepper and ExtSTSStepper."));
+    inner_stepper.reset(raw);
+
+    const auto initial_condition_nvector =
+      internal::make_nvector_view(y0, inv_ctx.arkode_ctx);
+
+    arkode_mem.reset(MRIStepCreate(
+      this->explicit_function ?
+        &internal::rhs_callback<VectorType,
+                                CallbackContext,
+                                &MRIStepper<VectorType>::explicit_function> :
+        ARKRhsFn(nullptr),
+      this->implicit_function ?
+        &internal::rhs_callback<VectorType,
+                                CallbackContext,
+                                &MRIStepper<VectorType>::implicit_function> :
+        ARKRhsFn(nullptr),
+      t0,
+      initial_condition_nvector,
+      raw,
+      inv_ctx.arkode_ctx));
+    Assert(arkode_mem != nullptr, ExcInternalError());
+
+    callback_ctx = {this, &inv_ctx.pending_exception};
+    status       = ARKodeSetUserData(arkode_mem.get(), &callback_ctx);
+    AssertARKode(status);
+
+    this->setup_coupling_and_controller(arkode_mem.get());
+    this->template setup_slow_solver<CallbackContext>(arkode_mem.get(), y0);
+
+    if (this->custom_setup)
+      this->custom_setup(arkode_mem.get());
+  }
+
+
+  template <typename VectorType>
+  void
+  MRIStepper<VectorType>::resize(double t0, const VectorType &y0, double hscale)
+  {
+    Assert(arkode_mem != nullptr, ExcInternalError());
+
+    inner->resize(t0, y0, hscale);
+
+    const auto y0_nvector =
+      internal::make_nvector_view(y0, this->invocation_context().arkode_ctx);
+
+    const int status =
+      ARKodeResize(arkode_mem.get(), y0_nvector, hscale, t0, nullptr, nullptr);
+    AssertARKode(status);
+    (void)status;
+
+    this->template setup_slow_solver<CallbackContext>(arkode_mem.get(), y0);
+  }
+
+
+  template <typename VectorType>
+  void *
+  MRIStepper<VectorType>::get_arkode_memory() const
+  {
+    return arkode_mem.get();
+  }
+
+
+  template <typename VectorType>
+  std::shared_ptr<ARKodeStepper<VectorType>>
+  MRIStepper<VectorType>::get_inner_stepper() const
+  {
+    return inner;
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // ExtSTSStepper implementation
+  // ---------------------------------------------------------------------------
+
+  template <typename VectorType>
+  ExtSTSStepper<VectorType>::ExtSTSStepper(const AdditionalData &data)
+    : MRIStepperBase<VectorType>(data.slow)
+    , data(data)
+    , arkode_mem(nullptr, [](void *mem) {
+      if (mem)
+        ARKodeFree(&mem);
+    })
+  {}
+
+
+  template <typename VectorType>
+  void
+  ExtSTSStepper<VectorType>::reinit(double t0, const VectorType &y0)
+  {
+    const auto inv_ctx = this->invocation_context();
+
+    arkode_mem.reset();
+    sts_mem = nullptr;
+    this->implicit_solver.reset();
+
+    Assert(sts_function, ExcFunctionNotProvided("sts_function"));
+    Assert(dominant_eigenvalue_function,
+           ExcFunctionNotProvided("dominant_eigenvalue_function"));
+    Assert(this->explicit_function || this->implicit_function,
+           ExcFunctionNotProvided("explicit_function || implicit_function"));
+
+    auto dom_eig_callback = [](SUNDIALS::realtype  tt,
+                               N_Vector            yy,
+                               N_Vector            fn,
+                               SUNDIALS::realtype *lambdaR,
+                               SUNDIALS::realtype *lambdaI,
+                               void               *user_data,
+                               N_Vector /*temp1*/,
+                               N_Vector /*temp2*/,
+                               N_Vector /*temp3*/) -> int {
+      Assert(user_data != nullptr, ExcInternalError());
+      auto &ctx    = *static_cast<CallbackContext *>(user_data);
+      auto *src_yy = internal::unwrap_nvector_const<VectorType>(yy);
+      auto *src_fn = internal::unwrap_nvector_const<VectorType>(fn);
+
+      std::complex<double> lambda;
+
+      const int ret = Utilities::call_and_possibly_capture_exception(
+        [&]() {
+          lambda =
+            ctx.stepper->dominant_eigenvalue_function(tt, *src_yy, *src_fn);
+        },
+        *ctx.pending_exception);
+
+      *lambdaR = static_cast<SUNDIALS::realtype>(lambda.real());
+      *lambdaI = static_cast<SUNDIALS::realtype>(lambda.imag());
+      return ret;
+    };
+
+    const auto initial_condition_nvector =
+      internal::make_nvector_view(y0, inv_ctx.arkode_ctx);
+
+    arkode_mem.reset(MRIStepCreateExtSTS(
+      &internal::rhs_callback<VectorType,
+                              CallbackContext,
+                              &ExtSTSStepper<VectorType>::sts_function>,
+      this->explicit_function ?
+        &internal::rhs_callback<VectorType,
+                                CallbackContext,
+                                &ExtSTSStepper<VectorType>::explicit_function> :
+        ARKRhsFn(nullptr),
+      this->implicit_function ?
+        &internal::rhs_callback<VectorType,
+                                CallbackContext,
+                                &ExtSTSStepper<VectorType>::implicit_function> :
+        ARKRhsFn(nullptr),
+      t0,
+      initial_condition_nvector,
+      inv_ctx.arkode_ctx));
+    Assert(arkode_mem != nullptr, ExcInternalError());
+
+    // ExtSTS forwards the user data to the inner LSRK integrator.
+    callback_ctx = {this, &inv_ctx.pending_exception};
+    int status   = ARKodeSetUserData(arkode_mem.get(), &callback_ctx);
+    AssertARKode(status);
+
+    status = MRIStepGetSTS(arkode_mem.get(), &sts_mem);
+    AssertARKode(status);
+    Assert(sts_mem != nullptr, ExcInternalError());
+
+    status = LSRKStepSetDomEigFn(sts_mem, dom_eig_callback);
+    AssertARKode(status);
+
+    if (data.sts.dom_eig_frequency != numbers::invalid_unsigned_int)
+      {
+        status =
+          LSRKStepSetDomEigFrequency(sts_mem, data.sts.dom_eig_frequency);
+        AssertARKode(status);
+      }
+
+    if (data.sts.max_num_stages > 0)
+      {
+        status =
+          LSRKStepSetMaxNumStages(sts_mem,
+                                  static_cast<int>(data.sts.max_num_stages));
+        AssertARKode(status);
+      }
+
+    if (!data.sts.method_name.empty())
+      {
+        status =
+          LSRKStepSetSTSMethodByName(sts_mem, data.sts.method_name.c_str());
+        AssertARKode(status);
+      }
+
+    this->setup_coupling_and_controller(arkode_mem.get());
+    this->template setup_slow_solver<CallbackContext>(arkode_mem.get(), y0);
+
+    if (this->custom_setup)
+      this->custom_setup(arkode_mem.get());
+
+    if (sts_custom_setup)
+      sts_custom_setup(sts_mem);
+  }
+
+
+  template <typename VectorType>
+  void
+  ExtSTSStepper<VectorType>::resize(double            t0,
+                                    const VectorType &y0,
+                                    double            hscale)
+  {
+    Assert(arkode_mem != nullptr, ExcInternalError());
+
+    const auto inv_ctx = this->invocation_context();
+
+    const auto y0_nvector = internal::make_nvector_view(y0, inv_ctx.arkode_ctx);
+
+    int status =
+      ARKodeResize(arkode_mem.get(), y0_nvector, hscale, t0, nullptr, nullptr);
+    AssertARKode(status);
+
+    // ExtSTS sets the step size of the inner integrator in every stage.
+    status = ARKodeResize(sts_mem, y0_nvector, 1.0, t0, nullptr, nullptr);
+    AssertARKode(status);
+    (void)status;
+
+    this->template setup_slow_solver<CallbackContext>(arkode_mem.get(), y0);
+  }
+
+
+  template <typename VectorType>
+  void *
+  ExtSTSStepper<VectorType>::get_arkode_memory() const
+  {
+    return arkode_mem.get();
+  }
+
+
+  template <typename VectorType>
+  void *
+  ExtSTSStepper<VectorType>::get_sts_memory() const
+  {
+    return sts_mem;
+  }
+
+#  endif // DEAL_II_SUNDIALS_VERSION_GTE(7, 9, 0)
 
 } // namespace SUNDIALS
 
