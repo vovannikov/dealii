@@ -1,7 +1,7 @@
 ## -----------------------------------------------------------------------------
 ##
 ## SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception OR LGPL-2.1-or-later
-## Copyright (C) 2017 - 2025 by the deal.II authors
+## Copyright (C) 2017 - 2026 by the deal.II authors
 ##
 ## This file is part of the deal.II library.
 ##
@@ -28,6 +28,7 @@
 # e.g.,
 #
 # /prefix/include/ida/ida.h
+# /prefix/include/cvode/cvode.h
 # /prefix/include/kinsol/kinsol.h
 # /prefix/include/sundials/sundials_nvector.h
 #
@@ -53,6 +54,11 @@ deal_ii_find_library(SUNDIALS_LIB_IDA NAMES sundials_ida
   )
 
 deal_ii_find_library(SUNDIALS_LIB_ARKODE NAMES sundials_arkode
+  HINTS ${SUNDIALS_DIR}
+  PATH_SUFFIXES lib${LIB_SUFFIX} lib64 lib
+  )
+
+deal_ii_find_library(SUNDIALS_LIB_CVODE NAMES sundials_cvode
   HINTS ${SUNDIALS_DIR}
   PATH_SUFFIXES lib${LIB_SUFFIX} lib64 lib
   )
@@ -168,6 +174,7 @@ process_feature(SUNDIALS
     ${_sundials_lib_core}
     ${_sundials_lib_ida}
     SUNDIALS_LIB_ARKODE
+    SUNDIALS_LIB_CVODE
     SUNDIALS_LIB_KINSOL
     SUNDIALS_LIB_SER
     ${_sundials_lib_par}
@@ -179,6 +186,7 @@ process_feature(SUNDIALS
     SUNDIALS_LIB_IDA
     SUNDIALS_LIB_IDAS
     SUNDIALS_LIB_ARKODE
+    SUNDIALS_LIB_CVODE
     SUNDIALS_LIB_KINSOL
     SUNDIALS_LIB_SER
     ${_sundials_lib_par}

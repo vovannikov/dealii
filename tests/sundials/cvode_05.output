@@ -1,0 +1,9 @@
+
+DEAL::Mode: none
+DEAL::Solved, error: OK
+DEAL::Mode: recoverable once
+DEAL::Solved, error: OK
+DEAL::Mode: recoverable at start
+DEAL::Caught RecoverableUserCallbackError
+DEAL::Mode: unrecoverable
+DEAL::Caught exception with expected message: true

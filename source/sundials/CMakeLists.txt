@@ -19,6 +19,7 @@ if (DEAL_II_WITH_SUNDIALS)
     ${_src}
     arkode_stepper.cc
     arkode.cc
+    cvode.cc
     ida.cc
     kinsol.cc
     n_vector.cc
@@ -30,6 +31,7 @@ if (DEAL_II_WITH_SUNDIALS)
     ${_inst}
     arkode_stepper.inst.in
     arkode.inst.in
+    cvode.inst.in
     n_vector.inst.in
     sunlinsol_wrapper.inst.in
     )

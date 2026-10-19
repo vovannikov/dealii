@@ -1,0 +1,6 @@
+New: Added the class SUNDIALS::CVode, which wraps the SUNDIALS CVODE solver
+for stiff and nonstiff ordinary differential equations using variable-order,
+variable-step Adams or BDF linear multistep methods. Its interface follows the
+one of SUNDIALS::ARKode, but does not require a stepper object.
+<br>
+(Vladimir Ivannikov, 2026/10/16)
