@@ -1,0 +1,17 @@
+set Final time                        = 6.28
+set Initial time                      = 0
+set Time interval between each output = 0.2
+
+subsection Error control
+  set Absolute error tolerance = 1e-10
+  set Relative error tolerance = 1e-09
+end
+
+subsection Running parameters
+  set Anderson-acceleration subspace          = 3
+  set Initial step size                       = 0.01
+  set Linear multistep method                 = adams
+  set Maximum number of nonlinear iterations  = 10
+  set Maximum order                           = 12
+  set Minimum step size                       = 0
+end
