@@ -404,7 +404,6 @@ namespace SUNDIALS
   template <typename VectorType>
   ARKStepper<VectorType>::ARKStepper(const AdditionalData &data)
     : data(data)
-    , default_mass_solver(nullptr, internal::free_linear_solver)
     , arkode_mem(nullptr, [](void *mem) {
       if (mem)
         ARKStepFree(&mem);
@@ -586,18 +585,19 @@ namespace SUNDIALS
         // The solvers of the previous setup are only replaced after ARKODE
         // uses the new ones.
         std::unique_ptr<internal::LinearSolverWrapper<VectorType>>
-                                     new_mass_solver;
-        internal::SUNLinearSolverPtr new_default_mass_solver(
-          nullptr, internal::free_linear_solver);
+                                                      new_mass_solver;
+        std::optional<internal::SundialsLinearSolver> new_default_mass_solver;
         if (solve_mass)
           {
-            new_mass_solver.emplace(solve_mass,
-                                    inv_ctx.pending_exception
+            new_mass_solver =
+              std::make_unique<internal::LinearSolverWrapper<VectorType>>(
+                solve_mass,
+                inv_ctx.pending_exception
 #  if DEAL_II_SUNDIALS_VERSION_GTE(6, 0, 0)
-                                    ,
-                                    inv_ctx.arkode_ctx
+                ,
+                inv_ctx.arkode_ctx
 #  endif
-            );
+              );
             sun_mass_linear_solver = *new_mass_solver;
           }
         else
