@@ -77,9 +77,48 @@ namespace internal
                             const double                     target_error,
                             const MPI_Comm                   mpi_communicator);
         } // namespace RefineAndCoarsenFixedFraction
-      } // namespace GridRefinement
-    } // namespace distributed
-  } // namespace parallel
+
+        namespace RefineAndCoarsenOptimize
+        {
+          /**
+           * Compute the threshold of
+           * dealii::GridRefinement::refine_and_coarsen_optimize() for the
+           * indicators of all locally owned cells of all processes, by
+           * gathering all indicators on every process and running the serial
+           * scan. Cells with an indicator larger or equal to the returned
+           * value are to be refined. Infinity is returned if all indicators
+           * are zero. This is a collective call.
+           */
+          template <typename number>
+          double
+          compute_threshold_exact(
+            const dealii::Vector<number>  &locally_owned_indicators,
+            const types::global_cell_index n_global_active_cells,
+            const unsigned int             dim,
+            const unsigned int             order,
+            const MPI_Comm                 mpi_communicator);
+
+          /**
+           * Like compute_threshold_exact(), but using only global sums over a
+           * histogram of @p n_bins logarithmically spaced bins between the
+           * smallest and largest positive indicator. The returned value is
+           * the lower edge of a bin, so the threshold is exact up to the
+           * bin width (the ratio of two adjacent edges is
+           * (max/min)^(1/n_bins)).
+           */
+          template <typename number>
+          double
+          compute_threshold_histogram(
+            const dealii::Vector<number>  &locally_owned_indicators,
+            const types::global_cell_index n_global_active_cells,
+            const unsigned int             dim,
+            const unsigned int             order,
+            const unsigned int             n_bins,
+            const MPI_Comm                 mpi_communicator);
+        } // namespace RefineAndCoarsenOptimize
+      }   // namespace GridRefinement
+    }     // namespace distributed
+  }       // namespace parallel
 } // namespace internal
 
 
@@ -212,8 +251,40 @@ namespace parallel
         const double                          top_fraction_of_error,
         const double                          bottom_fraction_of_error,
         const VectorTools::NormType           norm_type = VectorTools::L1_norm);
+
+      /**
+       * Like ::dealii::GridRefinement::refine_and_coarsen_optimize(), but
+       * designed for parallel computations. The vector of criteria has one
+       * entry per active cell of the current triangulation, but only the
+       * entries of locally owned cells are used. The cost functional is
+       * evaluated with the global number of active cells and the global
+       * sums of the indicators, so the marking does not depend on how the
+       * cells are distributed. No cells are marked for coarsening, and none
+       * are marked for refinement if all indicators are zero.
+       *
+       * For meshes with up to 100000 active cells the result is identical to
+       * the serial function applied to the same indicators. For larger meshes
+       * the threshold is found from a histogram of 4096 logarithmically
+       * spaced bins (see
+       * internal::parallel::distributed::GridRefinement::RefineAndCoarsenOptimize::compute_threshold_histogram())
+       * and is exact only up to the bin width.
+       *
+       * @param[in,out] tria The triangulation whose cells this function is
+       * supposed to mark for refinement.
+       *
+       * @param[in] criteria The refinement criterion computed on each mesh cell
+       * active on the current triangulation. Entries may not be negative.
+       *
+       * @param[in] order The order of the error decay, see
+       * ::dealii::GridRefinement::refine_and_coarsen_optimize().
+       */
+      template <int dim, typename Number, int spacedim>
+      void
+      refine_and_coarsen_optimize(dealii::Triangulation<dim, spacedim> &tria,
+                                  const dealii::Vector<Number> &criteria,
+                                  const unsigned int            order = 2);
     } // namespace GridRefinement
-  } // namespace distributed
+  }   // namespace distributed
 } // namespace parallel
 
 

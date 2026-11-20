@@ -42,6 +42,22 @@ for (S : REAL_SCALARS)
                                    const double,
                                    const MPI_Comm);
             \}
+            namespace RefineAndCoarsenOptimize
+            \{
+              template double
+              compute_threshold_exact<S>(const dealii::Vector<S> &,
+                                         const types::global_cell_index,
+                                         const unsigned int,
+                                         const unsigned int,
+                                         const MPI_Comm);
+              template double
+              compute_threshold_histogram<S>(const dealii::Vector<S> &,
+                                             const types::global_cell_index,
+                                             const unsigned int,
+                                             const unsigned int,
+                                             const unsigned int,
+                                             const MPI_Comm);
+            \}
           \}
         \}
       \}
@@ -77,6 +93,14 @@ for (S : REAL_SCALARS; deal_II_dimension : DIMENSIONS)
             const double,
             const double,
             const VectorTools::NormType);
+
+          template void
+          refine_and_coarsen_optimize<deal_II_dimension,
+                                      S,
+                                      deal_II_dimension>(
+            dealii::Triangulation<deal_II_dimension> &,
+            const dealii::Vector<S> &,
+            const unsigned int);
         \}
       \}
     \}
@@ -109,6 +133,14 @@ for (S : REAL_SCALARS; deal_II_dimension : DIMENSIONS)
             const double,
             const double,
             const VectorTools::NormType);
+
+          template void
+          refine_and_coarsen_optimize<deal_II_dimension - 1,
+                                      S,
+                                      deal_II_dimension>(
+            dealii::Triangulation<deal_II_dimension - 1, deal_II_dimension> &,
+            const dealii::Vector<S> &,
+            const unsigned int);
         \}
       \}
     \}

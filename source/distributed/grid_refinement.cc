@@ -11,6 +11,7 @@
 // -----------------------------------------------------------------------------
 
 
+#include <deal.II/base/mpi.h>
 #include <deal.II/base/utilities.h>
 
 #include <deal.II/lac/block_vector.h>
@@ -28,9 +29,11 @@
 #  include <deal.II/grid/tria_iterator.h>
 
 #  include <algorithm>
+#  include <cmath>
 #  include <functional>
 #  include <limits>
 #  include <numeric>
+#  include <vector>
 #endif
 
 DEAL_II_NAMESPACE_OPEN
@@ -279,8 +282,8 @@ namespace internal
 
           const double local_min = min_element(criteria),
                        local_max = max_element(criteria);
-          double       comp[2]   = {local_min, -local_max};
-          double       result[2] = {0, 0};
+          double comp[2]         = {local_min, -local_max};
+          double result[2]       = {0, 0};
 
           // compute the minimum on processor zero
           const int ierr = MPI_Reduce(
@@ -482,9 +485,192 @@ namespace internal
             return -1;
           }
         } // namespace RefineAndCoarsenFixedFraction
-      } // namespace GridRefinement
-    } // namespace distributed
-  } // namespace parallel
+
+
+
+        namespace RefineAndCoarsenOptimize
+        {
+          namespace
+          {
+            // J(m) = (N + (2^d - 1) m)^(order/d) * (E - rho * S), see
+            // dealii::GridRefinement::refine_and_coarsen_optimize().
+            double
+            cost(const unsigned int dim,
+                 const unsigned int order,
+                 const double       n_cells,
+                 const double       n_marked,
+                 const double       total_error,
+                 const double       marked_error)
+            {
+              const double reduction_factor = 1. - std::pow(2., -1. * order);
+              return std::pow((std::pow(2., dim) - 1) * n_marked + n_cells,
+                              static_cast<double>(order) / dim) *
+                     (total_error - reduction_factor * marked_error);
+            }
+          } // namespace
+
+
+
+          template <typename number>
+          double
+          compute_threshold_exact(
+            const dealii::Vector<number>  &locally_owned_indicators,
+            const types::global_cell_index n_global_active_cells,
+            const unsigned int             dim,
+            const unsigned int             order,
+            const MPI_Comm                 mpi_communicator)
+          {
+            const std::vector<double> local(locally_owned_indicators.begin(),
+                                            locally_owned_indicators.end());
+            std::vector<double>       sorted;
+            for (const auto &rank_indicators :
+                 Utilities::MPI::all_gather(mpi_communicator, local))
+              sorted.insert(sorted.end(),
+                            rank_indicators.begin(),
+                            rank_indicators.end());
+            std::sort(sorted.begin(), sorted.end(), std::greater<double>());
+
+            if (sorted.empty() || sorted.front() == 0)
+              return std::numeric_limits<double>::infinity();
+
+            // sum in sorted order so that the result does not depend on the
+            // distribution of cells
+            const double total_error =
+              std::accumulate(sorted.begin(), sorted.end(), 0.);
+
+            double      marked_error = 0;
+            double      min_cost     = std::numeric_limits<double>::max();
+            std::size_t min_arg      = 0;
+            for (std::size_t M = 0; M < sorted.size(); ++M)
+              {
+                marked_error += sorted[M];
+                const double c = cost(dim,
+                                      order,
+                                      n_global_active_cells,
+                                      M + 1,
+                                      total_error,
+                                      marked_error);
+                if (c <= min_cost)
+                  {
+                    min_cost = c;
+                    min_arg  = M;
+                  }
+              }
+
+            return sorted[min_arg];
+          }
+
+
+
+          template <typename number>
+          double
+          compute_threshold_histogram(
+            const dealii::Vector<number>  &locally_owned_indicators,
+            const types::global_cell_index n_global_active_cells,
+            const unsigned int             dim,
+            const unsigned int             order,
+            const unsigned int             n_bins_requested,
+            const MPI_Comm                 mpi_communicator)
+          {
+            Assert(n_bins_requested > 0, ExcInternalError());
+
+            double local_min = std::numeric_limits<double>::max();
+            double local_max = 0;
+            for (const number v : locally_owned_indicators)
+              if (v > 0)
+                {
+                  local_min = std::min<double>(local_min, v);
+                  local_max = std::max<double>(local_max, v);
+                }
+
+            // one reduction for the global min and negative max
+            double extrema[2] = {local_min, -local_max};
+            int    ierr       = MPI_Allreduce(
+              MPI_IN_PLACE, extrema, 2, MPI_DOUBLE, MPI_MIN, mpi_communicator);
+            AssertThrowMPI(ierr);
+
+            const double global_min = extrema[0];
+            const double global_max = -extrema[1];
+            if (global_max <= 0)
+              return std::numeric_limits<double>::infinity();
+
+            const int    n_bins    = (global_max > global_min) ?
+                                       static_cast<int>(n_bins_requested) :
+                                       1;
+            const double log_ratio = std::log(global_max / global_min);
+
+            // lower edge of bin k, edge(n_bins) == global_max
+            const auto edge = [&](const int k) {
+              if (k <= 0)
+                return global_min;
+              if (k >= n_bins)
+                return global_max;
+              return global_min * std::exp(log_ratio * k / n_bins);
+            };
+
+            // The bin is corrected against edge() so that bin membership
+            // and the final comparison "indicator >= edge" agree exactly.
+            const auto bin_of = [&](const double v) {
+              int k = (n_bins > 1) ? static_cast<int>(std::log(v / global_min) /
+                                                      log_ratio * n_bins) :
+                                     0;
+              k     = std::clamp(k, 0, n_bins - 1);
+              while (k > 0 && v < edge(k))
+                --k;
+              while (k < n_bins - 1 && v >= edge(k + 1))
+                ++k;
+              return k;
+            };
+
+            // counts, sums per bin, and the total error at the end
+            std::vector<double> data(2 * n_bins + 1, 0.);
+            for (const number v : locally_owned_indicators)
+              {
+                data[2 * n_bins] += v;
+                if (v > 0)
+                  {
+                    const int k = bin_of(v);
+                    data[k] += 1;
+                    data[n_bins + k] += v;
+                  }
+              }
+            ierr = MPI_Allreduce(MPI_IN_PLACE,
+                                 data.data(),
+                                 data.size(),
+                                 MPI_DOUBLE,
+                                 MPI_SUM,
+                                 mpi_communicator);
+            AssertThrowMPI(ierr);
+
+            const double total_error = data[2 * n_bins];
+
+            double n_marked     = 0;
+            double marked_error = 0;
+            double min_cost     = std::numeric_limits<double>::max();
+            int    min_arg      = n_bins - 1;
+            for (int k = n_bins - 1; k >= 0; --k)
+              {
+                n_marked += data[k];
+                marked_error += data[n_bins + k];
+                const double c = cost(dim,
+                                      order,
+                                      n_global_active_cells,
+                                      n_marked,
+                                      total_error,
+                                      marked_error);
+                if (c <= min_cost)
+                  {
+                    min_cost = c;
+                    min_arg  = k;
+                  }
+              }
+
+            return edge(min_arg);
+          }
+        } // namespace RefineAndCoarsenOptimize
+      }   // namespace GridRefinement
+    }     // namespace distributed
+  }       // namespace parallel
 } // namespace internal
 
 
@@ -628,8 +814,60 @@ namespace parallel
               break;
           }
       }
+
+
+
+      template <int dim, typename Number, int spacedim>
+      void
+      refine_and_coarsen_optimize(dealii::Triangulation<dim, spacedim> &tria,
+                                  const dealii::Vector<Number> &criteria,
+                                  const unsigned int            order)
+      {
+        Assert(criteria.size() == tria.n_active_cells(),
+               ExcDimensionMismatch(criteria.size(), tria.n_active_cells()));
+        Assert(criteria.is_non_negative(),
+               dealii::GridRefinement::ExcNegativeCriteria());
+
+        Vector<Number> locally_owned_indicators(
+          n_locally_owned_active_cells(tria));
+        get_locally_owned_indicators(tria, criteria, locally_owned_indicators);
+
+        const MPI_Comm mpi_communicator = tria.get_mpi_communicator();
+
+        const types::global_cell_index n_global_active_cells =
+          tria.n_global_active_cells();
+
+        // The exact scan needs all indicators on every rank and is only
+        // used for small meshes.
+        constexpr types::global_cell_index max_n_cells_exact = 100000;
+        constexpr unsigned int             n_bins            = 4096;
+
+        const double top_threshold =
+          (n_global_active_cells <= max_n_cells_exact) ?
+            dealii::internal::parallel::distributed::GridRefinement::
+              RefineAndCoarsenOptimize::compute_threshold_exact(
+                locally_owned_indicators,
+                n_global_active_cells,
+                dim,
+                order,
+                mpi_communicator) :
+            dealii::internal::parallel::distributed::GridRefinement::
+              RefineAndCoarsenOptimize::compute_threshold_histogram(
+                locally_owned_indicators,
+                n_global_active_cells,
+                dim,
+                order,
+                n_bins,
+                mpi_communicator);
+
+        // no coarsening
+        mark_cells(tria,
+                   criteria,
+                   top_threshold,
+                   std::numeric_limits<Number>::lowest());
+      }
     } // namespace GridRefinement
-  } // namespace distributed
+  }   // namespace distributed
 } // namespace parallel
 
 
