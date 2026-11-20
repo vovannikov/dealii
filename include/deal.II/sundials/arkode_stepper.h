@@ -1189,7 +1189,7 @@ namespace SUNDIALS
      * SUNDIALS' default linear solver for the mass system. This is used if the
      * user provides mass_times_vector() but not solve_mass().
      */
-    internal::SUNLinearSolverPtr default_mass_solver;
+    std::optional<internal::SundialsLinearSolver> default_mass_solver;
 
     /**
      * ARKODE memory object. Declared after the solvers above so that it is
