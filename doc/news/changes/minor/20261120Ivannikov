@@ -1,0 +1,7 @@
+New: parallel::distributed::GridRefinement::refine_and_coarsen_optimize() is
+the counterpart of GridRefinement::refine_and_coarsen_optimize() for
+parallel::distributed::Triangulation. It uses the global number of cells and
+the global sum of the indicators, so the marking does not depend on the
+partitioning.
+<br>
+(Vladimir Ivannikov, 2026/11/20)
